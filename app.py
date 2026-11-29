@@ -366,8 +366,18 @@ def is_sports_market(question, slug=None):
         return True
     if "o/u" in q or "over/under" in q:
         return True
-    if re.search(r"\bvs\.?\b", q) and re.search(
-            r"\b(o/u|total|spread|win|beat|defeat|score|goals|points)\b", q):
+    # Akýkoľvek zápasový formát "X vs. Y" = šport. Radšej over-block
+    # (predtým sa vyžadovalo aj slovo win/score..., takže "USC vs. UCLA" prešlo).
+    if re.search(r"\bvs\.?\s", q):
+        return True
+    sports_events_kw = [
+        "tour de france", "giro d'italia", "vuelta", "grand prix", "super bowl",
+        "world series", "stanley cup", "nba finals", "champions league",
+        "wimbledon", "roland garros", "french open", "us open", "australian open",
+        "olympic", "heisman", "ballon d'or", "mvp", "march madness", "final four",
+        "premier league", "la liga", "serie a", "bundesliga", "ligue 1",
+    ]
+    if any(k in q for k in sports_events_kw):
         return True
     if re.search(r"win on \d{4}-\d{2}-\d{2}", q):
         return True
@@ -415,6 +425,11 @@ def detect_edge_type(question, days_to_end, yes_price):
     if p3.get("forcePass"):
         return None, p3["reason"]
 
+    # Tvrdé bloky frameworku (voľby, vojnová eskalácia)
+    hard_block = framework_hard_block(question)
+    if hard_block:
+        return None, hard_block
+
     # Pure directional lottery indicators → no edge
     directional_kw = ["up or down", "5 minutes", "hourly", "daily", "minute",
                       "this week", "today"]
@@ -442,12 +457,13 @@ def detect_edge_type(question, days_to_end, yes_price):
 
     # ----- TIME DECAY (explicit) -----
     # Milestone language in question
-    milestone_kw = ["agreement", "deal", "signed", "ceasefire", "summit", "meeting",
-                    "announcement", "vote", "resolution", "treaty", "deliver",
-                    "sign into law", "approve", "pass ", "ratif", "deploy",
-                    "withdraw", "return to normal", "restore", "launch", "IPO",
-                    "resign", "fired", "removed", "appointed", "confirmed"]
-    has_milestone = any(k in q for k in milestone_kw)
+    # Hranica slova na začiatku: "deal" už nechytí "ideal", "ipo" je malými.
+    milestone_re = (r"\b(agreement|deal|signed|sign|ceasefire|summit|meeting|"
+                    r"announce|vote|resolution|treaty|deliver|sign into law|approv|"
+                    r"pass\b|ratif|deploy|withdraw|return to normal|returns to normal|"
+                    r"restore|launch|ipo\b|resign|fired|removed|appointed|confirmed|"
+                    r"end of)")
+    has_milestone = bool(re.search(milestone_re, q))
 
     # Explicit deadline in text
     has_text_deadline = bool(re.search(
@@ -469,30 +485,30 @@ def detect_edge_type(question, days_to_end, yes_price):
     # Market s krátkym endDate (<=60 dní) + event-driven category
     # Nie sports directional (to je lotéria), ale geopolitics, politics, crypto — tu čas
     # pracuje proti YES outcomes (veci sa väčšinou nestihnú)
-    event_categories_kw = ["ceasefire", "iran", "israel", "ukraine", "russia", "china",
-                           "taiwan", "nato", "election", "nomination", "impeach",
-                           "resign", "tariff", "sanction", "ban", "law", "act",
-                           "regulation", "rate cut", "rate hike", "recession",
-                           "diplomatic", "invasion", "annex"]
-    has_event = any(k in q for k in event_categories_kw)
+    # Celé slová — predtým "act" chytalo "contract", "ban" chytalo "bank",
+    # "law" chytalo "lawsuit". Voľby a invázia sú v tvrdých blokoch vyššie.
+    event_re = (r"\b(ceasefire|iran|iranian|israel|ukraine|russia|china|taiwan|nato|"
+                r"impeach|impeachment|resign|tariff|tariffs|sanction|sanctions|ban|"
+                r"law|act|regulation|diplomatic|annex|blockade)\b")
+    has_event = bool(re.search(event_re, q))
     if has_event and days_to_end is not None and days_to_end <= 90:
         return "time_decay", f"Event-driven + {int(days_to_end)} dní deadline → time works against YES"
 
-    # General "by" deadline with endDate
-    if has_text_deadline and days_to_end is not None and days_to_end <= 60:
+    # General "by" deadline with endDate — len ak existuje udalosť, ktorá sa má stihnúť
+    if (has_text_deadline and has_milestone
+            and days_to_end is not None and days_to_end <= 60):
         return "time_decay", f"Explicit deadline + {int(days_to_end)} dní do resolution"
 
-    # ----- STRUCTURAL (non-time-decay) -----
-    # Any market with endDate <=45 dní that is NOT a pure sports directional
-    # At this point, short-dated markets have structural theta on NO side
-    if (days_to_end is not None and days_to_end <= 45
-            and not is_sports_directional
-            and isinstance(yes_price, (int, float)) and 0.10 <= yes_price <= 0.90):
-        return "structural", f"Krátky deadline ({int(days_to_end)} dní) → štrukturálna theta pre NO"
+    # STRUCTURAL catch-all ZRUŠENÝ: "krátky deadline + cena 10–90 %" nie je
+    # mechanizmus, len popis každého trhu. Chytal šport, voľby aj cenové indexy.
 
     # ----- ASYMMETRIC CENTOVKA -----
+    # Len s pomenovateľným mechanizmom (milestone); inak je to čistá lotéria
+    # (mimozemšťania, Grónsko, "Trump out").
     if isinstance(yes_price, (int, float)) and 0.01 <= yes_price <= 0.05:
-        return "asymmetric", f"Centovka @ {yes_price:.3f} = max risk 1, asymmetric payoff"
+        if has_milestone:
+            return "asymmetric", f"Centovka @ {yes_price:.3f} s milestone — Tier C hypotéza"
+        return None, f"Centovka @ {yes_price:.3f} bez mechanizmu = lotéria"
 
     return None, "Žiadny jasný text/oracle/time-decay edge"
 
@@ -545,24 +561,82 @@ def information_edge_test(question):
         "inflation", "cpi", "gdp", "unemployment", "fed rate", "interest rate",
         "recession", "jobs report", "core cpi", "rate cut", "rate hike",
     ]
-    generic_crypto = [
-        "bitcoin price", "btc price", "ethereum price", "eth price",
-        "will btc reach", "will bitcoin hit", "will eth", "will btc hit",
-        "crude oil", "oil price", "wti", "brent", "natural gas",
-    ]    
-    generic_commodity = [
-        "crude oil", "oil price", "wti", "brent", "natural gas",
-        "gasoline price", "gold price", "silver price", "copper price",
-    ]  
     if any(s in q for s in generic_macro):
         return {"forcePass": True,
                 "reason": ("PROTOKOL 3: Generic macro print (CPI/GDP/Fed/jobs) — "
                            "profíci oceňujú konsenzom, žiadny info edge. AUTO PASS.")}
-    if any(s in q for s in generic_crypto):
+
+    # Ceny: crypto, komodity, valuácie, cenové indexy. Predtým sa chytali len
+    # presné frázy ("will btc reach"), takže "Bitcoin dip to $50k", zlato,
+    # SpaceX valuácia aj Ornn rental price prešli ako time_decay/structural.
+    price_verbs = (r"\b(price|prices|reach|reaches|hit|hits|dip|dips|fall|falls|drop|"
+                   r"drops|close|closes|settle|settles|trade|above|below|between|"
+                   r"all[- ]time high|ath)\b|\$")
+    crypto_assets = (r"\b(bitcoin|btc|ethereum|eth|solana|sol|xrp|dogecoin|doge|bnb|"
+                     r"cardano|ada|crypto)\b")
+    commodities = (r"\b(gold|silver|oil|crude|brent|wti|natural gas|copper|gasoline|"
+                   r"wheat|corn|lithium)\b")
+    if re.search(crypto_assets, q) and re.search(price_verbs, q):
         return {"forcePass": True,
                 "reason": ("PROTOKOL 3: Smerová crypto cenová stávka — lotéria bez "
                            "info edge (framework: IMMEDIATE PASS). AUTO PASS.")}
+    if re.search(commodities, q) and re.search(price_verbs, q):
+        return {"forcePass": True,
+                "reason": "PROTOKOL 3: Cena komodity — smerová stávka, AUTO PASS."}
+    if re.search(r"\b(market cap|valuation|fdv|fully diluted)\b", q):
+        return {"forcePass": True,
+                "reason": "PROTOKOL 3: Valuácia / market cap — smerová cenová stávka, AUTO PASS."}
+    if re.search(r"\b(hit|reach|dip|fall|drop|close|settle|trade|above|below|cost|costs)\b"
+                 r"[^?]*\$\s?\d", q):
+        return {"forcePass": True,
+                "reason": "PROTOKOL 3: Cenový prah ($) — smerová stávka na cenu, AUTO PASS."}
     return {"forcePass": False, "reason": "PROTOKOL 3: Nie je generic sentiment — edge test pokračuje."}
+
+
+def framework_hard_block(question):
+    """Tvrdé bloky z frameworku, ktoré platia bez ohľadu na cenu a skóre.
+    Voľby a vojnová eskalácia = smerová lotéria (NON-edge zóna).
+    Vracia dôvod (str) alebo None.
+    """
+    q = (question or "").lower()
+
+    # Voľby — výsledok hlasovania (nie procedurálne "election called by").
+    election_patterns = [
+        r"\bwin\b.*\b(election|race|primary|runoff|seat|seats|presidency|majority)\b",
+        r"\bmost seats\b",
+        r"\bcontrol (the )?(house|senate|parliament|congress)\b",
+        r"\bbalance of power\b",
+        r"\bnext (prime minister|president|chancellor|premier|mayor|governor)\b",
+        r"\b(presidential|democratic|republican) nominee\b",
+        r"\b(popular vote|vote share|margin of victory|turnout)\b",
+        r"\belection winner\b",
+    ]
+    if any(re.search(p, q) for p in election_patterns):
+        return "HARD BLOCK: Voľby = smerová stávka na výsledok hlasovania (NON-edge zóna)."
+
+    # Vojnová eskalácia — nepredvídateľné vojenské rozhodnutie.
+    war_patterns = [
+        r"\b(invade|invades|invasion)\b",
+        r"\bstrikes?\b(?!\s+(a\s+)?deal)",
+        r"\battacks?\b",
+        r"\bmilitary clash\b",
+        r"\bground offensive\b",
+        r"\bdeclare war\b",
+        r"\bfighting in\b",
+        r"\bnuclear (weapon|strike|test)\b",
+    ]
+    if any(re.search(p, q) for p in war_patterns):
+        return "HARD BLOCK: Vojnová eskalácia = lotéria na vojenské rozhodnutie (NON-edge zóna)."
+
+    return None
+
+
+def is_negated_question(question):
+    """Otázky, kde status quo = YES ("Will no X happen", "Will X remain").
+    Pri nich time-decay pracuje pre YES, nie pre NO."""
+    q = (question or "").lower().strip()
+    return bool(re.search(r"^will (there be )?no\b", q)
+                or re.search(r"^will\b.*\b(not|fail to|remain|stay|still)\b", q))
 def detect_catalyst(question, days_to_end):
     q = (question or "").lower()
     if any(k in q for k in ["vote", "voting", "election", "runoff"]):
@@ -995,6 +1069,12 @@ def score_market_v2(market, open_clusters=None):
     if edge_type == "asymmetric":
         side = "YES"
         entry_price = yes_price
+    elif edge_type in ("time_decay", "structural") and is_negated_question(raw_question):
+        # "Will no X happen by..." / "Will X remain..." — status quo = YES.
+        # Predtým tu engine kupoval NO = stávku, že sa X stane (opak tézy).
+        side = "YES"
+        entry_price = yes_price
+        edge_reason = f"{edge_reason} · negovaná otázka → status quo = YES"
     elif edge_type in ("time_decay", "structural"):
         # NO bias — base rate Polymarket = 75% NO wins
         side = "NO"
@@ -1226,7 +1306,8 @@ def markets():
             continue
 
         # Pre-filter: skip Sports (vždy PASS = strata času)
-        if categorize_market(m.get("question", "")) == "Sports":
+        if (categorize_market(m.get("question", "")) == "Sports"
+                or is_sports_market(m.get("question", ""), m.get("slug"))):
             continue
 
         # Pre-filter: skip markets with >270 days to end (opportunity cost)
@@ -1707,8 +1788,8 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="filter">
           <label>Min likvidita</label>
           <select id="minLiquidity">
-            <option value="25000">50 000 (tenké)</option>
-            <option value="50000" selected>75 000 (default)</option>
+            <option value="25000">25 000 (tenké)</option>
+            <option value="50000" selected>50 000 (default)</option>
             <option value="100000">100 000 (safe)</option>
             <option value="150000">150 000 (prísne)</option>
             <option value="250000">250 000 (Tier A)</option>
